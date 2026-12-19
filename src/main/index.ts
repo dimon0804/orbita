@@ -1,5 +1,6 @@
 import { app, BrowserWindow, clipboard, globalShortcut, ipcMain, Menu, nativeImage, Notification, session, shell, Tray } from 'electron'
-import { execFileSync } from 'child_process'
+import { promisify } from 'util'
+import { execFile } from 'child_process'
 import { existsSync } from 'fs'
 import { homedir } from 'os'
 import { join } from 'path'
@@ -10,19 +11,22 @@ import { Core, coreVersion, measureLatency, withProfileProxy } from './core'
 import { xrayVersion } from './xray'
 import { engageKillSwitch, releaseKillSwitch } from './killswitch'
 import { coreBin, xrayBin } from './paths'
-import { sys, enableElevatedTask, ensureElevated, isAdmin, relaunchAsAdmin, removeElevatedTask, setAutostart } from './admin'
+import { sys, setElevatedTask, ensureElevated, isAdmin, relaunchAsAdmin, setAutostart } from './admin'
 import { iconPath } from './paths'
 import { clearSystemProxy } from './sysproxy'
 import { importNekobox } from './nekobox'
 import { checkForUpdate, currentVersion, downloadUpdate, isPortable, runInstaller, UpdateInfo } from './updater'
 
-const core = new Core()
 let win: BrowserWindow | null = null
 let tray: Tray | null = null
 let quitting = false
 
 // Отдельная папка данных — для тестов и портативного режима.
 if (process.env.ORBITA_DATA) app.setPath('userData', process.env.ORBITA_DATA)
+const core = new Core()
+let logRevision = 0
+let recovery = Promise.resolve()
+let recovering = false
 // Права админа: один раз через UAC, дальше — через задачу планировщика без вопросов.
 if (
   ensureElevated({
@@ -40,7 +44,7 @@ if (!app.requestSingleInstanceLock()) process.exit(0)
 // Все операции с ядром — строго по очереди, иначе быстрые клики плодят процессы sing-box.
 let queue: Promise<unknown> = Promise.resolve()
 function serial<T>(fn: () => Promise<T>): Promise<T> {
-  const run = queue.then(fn, fn)
+  const run = queue.then(() => recovery).then(fn)
   queue = run.catch(() => {})
   return run
 }
@@ -60,7 +64,23 @@ function createWindow(show: boolean): void {
     icon: iconPath('icon.png'),
     webPreferences: { preload: join(__dirname, '../preload/index.js'), sandbox: false }
   })
-  win.on('ready-to-show', () => show && win?.show())
+  const window = win
+  let lastCrash = 0
+  window.webContents.on('render-process-gone', (_, details) => {
+    if (quitting || window.isDestroyed() || details.reason === 'clean-exit') return
+    if (Date.now() - lastCrash < 60_000) {
+      window.destroy()
+      return
+    }
+    lastCrash = Date.now()
+    window.reload()
+  })
+  window.on('closed', () => { if (win === window) win = null })
+  window.once('ready-to-show', () => {
+    if (show) window.show()
+    window.on('show', () => send('state', publicState()))
+    window.on('restore', () => send('state', publicState()))
+  })
   win.on('close', (e) => {
     if (!quitting && db().settings.closeToTray) {
       e.preventDefault()
@@ -163,14 +183,8 @@ async function patchSettings(patch: Partial<Settings>): Promise<void> {
   d.settings = { ...before, ...patch }
   save()
   if ('runAsAdmin' in patch) {
-    if (patch.runAsAdmin) {
-      d.elevateDeclined = false
-      try {
-        enableElevatedTask()
-      } catch {
-        /* без прав — задача создастся при запуске от администратора */
-      }
-    } else removeElevatedTask()
+    if (patch.runAsAdmin) d.elevateDeclined = false
+    void setElevatedTask(!!patch.runAsAdmin)
   }
   if ('hotkey' in patch) registerHotkey()
   if (patch.checkUpdates) void checkUpdates().catch(() => {})
@@ -321,7 +335,7 @@ async function engageFirewall(): Promise<void> {
     const r = await engageKillSwitch([coreBin(), xrayBin()])
     d.killSwitch = r.backup
     save(true)
-    core.emit('log', { t: Date.now(), level: 'warn', text: 'Kill switch: исходящий трафик закрыт брандмауэром до переподключения' })
+    core.log('warn', 'Kill switch: исходящий трафик закрыт брандмауэром до переподключения')
     if (r.disabled.length) notify('Kill switch не сработает полностью', `Брандмауэр Windows выключен для профилей: ${r.disabled.join(', ')}`, true)
   } catch (e) {
     notify('Kill switch не включился', errText(e), true)
@@ -513,7 +527,7 @@ const decodeTitle = (t: string | null): string | undefined => {
 }
 
 async function fetchSubscription(url: string, ua: string): Promise<{ text: string; info: Group['info']; title?: string }> {
-  const r = await netSession().fetch(url, { headers: { 'User-Agent': ua } })
+  const r = await netSession().fetch(url, { headers: { 'User-Agent': ua }, signal: AbortSignal.timeout(15000) })
   if (!r.ok) throw new Error(`Подписка ответила ${r.status}`)
   const text = await r.text()
   return {
@@ -638,6 +652,7 @@ function ipc(): void {
   const h = <A extends unknown[]>(ch: string, fn: (...a: A) => unknown): void => {
     ipcMain.handle(ch, async (_e, ...args) => {
       try {
+        if (!ch.startsWith('win:') && ch !== 'state') await recovery
         return { ok: true, data: await fn(...(args as A)) }
       } catch (e) {
         return { ok: false, error: errText(e) }
@@ -647,8 +662,11 @@ function ipc(): void {
 
   h('state', () => publicState())
   h('logs', () => core.logs)
+  h('logs:poll', (revision?: number) =>
+    revision === logRevision ? null : { revision: logRevision, lines: core.logs })
   h('logs:clear', () => {
     core.logs = []
+    logRevision++
   })
   h('settings', (p: Partial<Settings>) => patchSettings(p))
   h('mode', (m: ConnectMode) => setMode(m))
@@ -712,9 +730,11 @@ function ipc(): void {
   h('group:refresh', (id: string) => updateSubscription(id))
   h('latency', async (ids: string[]) => {
     const d = db()
-    const list = d.profiles.filter((p) => ids.includes(p.id))
+    const requested = new Set(ids)
+    const list = d.profiles.filter((p) => requested.has(p.id))
+    const byId = new Map(list.map((p) => [p.id, p]))
     await measureLatency(list, d.settings.testUrl, (id, delay) => {
-      const p = d.profiles.find((x) => x.id === id)
+      const p = byId.get(id)
       if (p) {
         p.latency = delay
         p.latencyAt = Date.now()
@@ -745,7 +765,7 @@ function ipc(): void {
   h('connections', () => (core.running ? core.connections() : { connections: [] }))
   h('connections:close', (id?: string) => core.closeConnection(id))
   h('ip', async () => {
-    const r = await netSession().fetch('https://ipwho.is/', { cache: 'no-store' })
+    const r = await netSession().fetch('https://ipwho.is/', { cache: 'no-store', signal: AbortSignal.timeout(8000) })
     return r.json()
   })
   h('neko:detect', () => nekoDir())
@@ -808,27 +828,41 @@ function ipc(): void {
 app.on('second-instance', showWindow)
 app.on('will-quit', () => globalShortcut.unregisterAll())
 
-app.whenReady().then(async () => {
+async function recoverPreviousSession(): Promise<void> {
+  const run = promisify(execFile)
   const d = db()
   if (d.corePid) {
     // Ядро пережило падение приложения — добиваем, иначе порты заняты.
     try {
-      const out = execFileSync(sys('tasklist.exe'), ['/FI', `PID eq ${d.corePid}`, '/FO', 'CSV', '/NH'], { encoding: 'utf-8', windowsHide: true })
-      if (/sing-box\.exe/i.test(out)) execFileSync(sys('taskkill.exe'), ['/PID', String(d.corePid), '/F'], { stdio: 'ignore', windowsHide: true })
+      const { stdout: out } = await run(sys('tasklist.exe'), ['/FI', `PID eq ${d.corePid}`, '/FO', 'CSV', '/NH'], { timeout: 5000, windowsHide: true })
+      if (/^"sing-box\.exe"/i.test(out)) await run(sys('taskkill.exe'), ['/PID', String(d.corePid), '/F'], { timeout: 5000, windowsHide: true })
     } catch {
       /* уже нет */
     }
     d.corePid = undefined
+    save()
   }
   // Прошлый запуск закрыл интернет kill switch'ем и не успел открыть.
-  if (d.killSwitch) await releaseFirewall()
+  if (d.killSwitch) {
+    await releaseFirewall()
+    broadcast()
+  }
   if (d.dirty) {
     // Прошлый запуск упал с включённым системным прокси.
     await clearSystemProxy(d.settings.mixedPort).catch(() => {})
     d.dirty = false
     save()
   }
+}
+
+app.whenReady().then(async () => {
+  const d = db()
   ipc()
+  const hidden = process.argv.includes('--hidden') || d.settings.startMinimized
+  createWindow(!hidden)
+  recovering = true
+  recovery = recoverPreviousSession().finally(() => { recovering = false })
+  if (d.settings.runAsAdmin && isAdmin() && !process.argv.includes('--no-elevate')) void setElevatedTask(true)
 
   core.on('status', (st: { state: string; error?: string }) => {
     if (st.state !== 'running') void updateNetProxy().catch(() => {})
@@ -839,7 +873,7 @@ app.whenReady().then(async () => {
     db().corePid = pid
     save(true)
   })
-  core.on('log', (l) => send('log', l))
+  core.on('log', () => { logRevision++ })
   core.on('traffic', (t: { up: number; down: number }) => {
     addTraffic(core.status.profileId, t.up, t.down)
     send('traffic', t)
@@ -849,26 +883,33 @@ app.whenReady().then(async () => {
   }, 30_000)
   // Пока работаем, раз в 5 секунд отдаём свежую статистику в окно.
   setInterval(() => {
-    if (core.running) broadcast()
+    if (!core.running || !win?.isVisible() || win.isMinimized()) return
+    const id = core.status.profileId
+    send('stats', { stats: d.stats, id, traffic: d.profiles.find((p) => p.id === id)?.traffic })
   }, 5_000)
 
+  await recovery
+  if (quitting) return
   tray = new Tray(nativeImage.createFromPath(iconPath('tray-off.png')))
   tray.on('click', showWindow)
   updateTray()
 
-  const hidden = process.argv.includes('--hidden') || d.settings.startMinimized
-  createWindow(!hidden)
   scheduleSubscriptions()
   registerHotkey()
   // Обновления: через 10 секунд после старта и дальше раз в 6 часов.
   setTimeout(() => void checkUpdates().catch(() => {}), 10_000)
   setInterval(() => void checkUpdates().catch(() => {}), 6 * 3600_000)
 
-  if (d.settings.connectOnLaunch && d.profiles.length) void connect().catch(() => {})
+  if (d.settings.connectOnLaunch && d.profiles.length && !quitting) void connect().catch(() => {})
 })
 
 app.on('before-quit', (e) => {
   quitting = true
+  if (recovering) {
+    e.preventDefault()
+    void recovery.then(() => app.quit())
+    return
+  }
   if (core.status.state !== 'stopped' && core.status.state !== 'error') {
     e.preventDefault()
     void serial(async () => {

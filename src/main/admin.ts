@@ -1,5 +1,6 @@
 import { app } from 'electron'
 import { execFile, execFileSync } from 'child_process'
+import { promisify } from 'util'
 import { join as pjoin } from 'path'
 
 /** Системные утилиты — только по полному пути, чтобы не подхватить чужие из PATH. */
@@ -12,6 +13,7 @@ export const sys = (exe: string): string => pjoin(process.env.SystemRoot || 'C:/
 const ELEVATED_TASK = 'Orbita (admin)'
 const LOGON_TASK = 'Orbita (autostart)'
 
+const run = promisify(execFile)
 let cached: boolean | null = null
 
 /** Проверяем уровень целостности токена: High (S-1-16-12288) — значит, процесс повышен. */
@@ -26,9 +28,9 @@ export function isAdmin(): boolean {
   return cached
 }
 
-function taskExists(name: string): boolean {
+async function taskExists(name: string): Promise<boolean> {
   try {
-    execFileSync(sys('schtasks.exe'), ['/Query', '/TN', name], { stdio: 'ignore', windowsHide: true })
+    await run(sys('schtasks.exe'), ['/Query', '/TN', name], { windowsHide: true, timeout: 5000 })
     return true
   } catch {
     return false
@@ -45,7 +47,7 @@ const psq = (s: string): string => `'${s.replace(/'/g, "''")}'`
  * работает на батарее, параллельные запуски разрешены (вторая копия упрётся в single-instance lock
  * и просто покажет окно первой).
  */
-function createTask(name: string, atLogon: boolean, extra: string[] = []): void {
+async function createTask(name: string, atLogon: boolean, extra: string[] = []): Promise<void> {
   const args = [...(app.isPackaged ? [] : [`"${app.getAppPath()}"`]), ...extra].join(' ')
   const script = `
 $a = New-ScheduledTaskAction -Execute ${psq(exePath())} ${args ? `-Argument ${psq(args)}` : ''}
@@ -53,8 +55,7 @@ $p = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdent
 $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances Parallel -StartWhenAvailable
 ${atLogon ? '$t = New-ScheduledTaskTrigger -AtLogOn -User ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)' : ''}
 Register-ScheduledTask -TaskName ${psq(name)} -Action $a -Principal $p -Settings $s ${atLogon ? '-Trigger $t' : ''} -Force | Out-Null`
-  execFileSync(sys('WindowsPowerShell/v1.0/powershell.exe'), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
-    stdio: 'ignore',
+  await run(sys('WindowsPowerShell/v1.0/powershell.exe'), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
     windowsHide: true,
     timeout: 20000
   })
@@ -72,24 +73,17 @@ export interface ElevationState {
  */
 export function ensureElevated(o: ElevationState): boolean {
   if (process.platform !== 'win32') return false
-  if (isAdmin()) {
-    if (o.enabled && !taskExists(ELEVATED_TASK)) {
-      try {
-        createTask(ELEVATED_TASK, false)
-      } catch {
-        /* не критично: просто спросим UAC в следующий раз */
-      }
-    }
-    return false
-  }
-  if (!o.enabled || process.argv.includes('--no-elevate')) return false
-  if (taskExists(ELEVATED_TASK)) {
+  if (!o.enabled || process.argv.includes('--no-elevate') || isAdmin()) return false
+  // На обычном пути достаточно одного обращения к планировщику.
+  try {
+    execFileSync(sys('schtasks.exe'), ['/Run', '/TN', ELEVATED_TASK], { stdio: 'ignore', windowsHide: true, timeout: 8000 })
+    return true
+  } catch {
+    // Если задача существует, но не запустилась, не повторяем запрос UAC.
     try {
-      execFileSync(sys('schtasks.exe'), ['/Run', '/TN', ELEVATED_TASK], { stdio: 'ignore', windowsHide: true })
-      return true
-    } catch {
+      execFileSync(sys('schtasks.exe'), ['/Query', '/TN', ELEVATED_TASK], { stdio: 'ignore', windowsHide: true, timeout: 5000 })
       return false
-    }
+    } catch { /* задачи нет */ }
   }
   // Задачи ещё нет — один раз просим UAC; повышенная копия сама зарегистрирует задачу.
   // Если человек уже отказал — больше сами не спрашиваем, только по кнопке.
@@ -108,12 +102,21 @@ export function ensureElevated(o: ElevationState): boolean {
   return false
 }
 
-export function enableElevatedTask(): void {
-  if (isAdmin() && !taskExists(ELEVATED_TASK)) createTask(ELEVATED_TASK, false)
+// Быстрые переключения в настройках должны применяться в исходном порядке.
+let pending = Promise.resolve()
+function enqueue(change: () => Promise<void>): Promise<void> {
+  pending = pending.then(change).catch(() => {})
+  return pending
 }
 
-export function removeElevatedTask(): void {
-  execFile(sys('schtasks.exe'), ['/Delete', '/F', '/TN', ELEVATED_TASK], { windowsHide: true }, () => {})
+export function setElevatedTask(enabled: boolean): Promise<void> {
+  return enqueue(async () => {
+    if (enabled) {
+      if (isAdmin() && !(await taskExists(ELEVATED_TASK))) await createTask(ELEVATED_TASK, false)
+    } else {
+      await run(sys('schtasks.exe'), ['/Delete', '/F', '/TN', ELEVATED_TASK], { windowsHide: true, timeout: 5000 })
+    }
+  })
 }
 
 export function relaunchAsAdmin(): Promise<boolean> {
@@ -140,11 +143,15 @@ export function relaunchAsAdmin(): Promise<boolean> {
  * чтобы TUN работал сразу и без UAC. Если не вышло — обычный ключ Run.
  */
 export function setAutostart(on: boolean, minimized: boolean): void {
+  void enqueue(() => applyAutostart(on, minimized))
+}
+
+async function applyAutostart(on: boolean, minimized: boolean): Promise<void> {
   const extra = minimized ? ['--hidden'] : []
   if (isAdmin()) {
     try {
-      if (on) createTask(LOGON_TASK, true, extra)
-      else if (taskExists(LOGON_TASK)) execFileSync(sys('schtasks.exe'), ['/Delete', '/F', '/TN', LOGON_TASK], { stdio: 'ignore', windowsHide: true })
+      if (on) await createTask(LOGON_TASK, true, extra)
+      else if (await taskExists(LOGON_TASK)) await run(sys('schtasks.exe'), ['/Delete', '/F', '/TN', LOGON_TASK], { windowsHide: true, timeout: 5000 })
       app.setLoginItemSettings({ openAtLogin: false })
       return
     } catch {

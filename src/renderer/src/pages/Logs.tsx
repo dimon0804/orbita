@@ -1,14 +1,43 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDownToLine, Copy, Search, Trash2 } from 'lucide-react'
 import type { LogLine } from '@shared/types'
-import { act, call, logs, toast, useStore } from '../api'
+import { act, call, toast } from '../api'
 import { Segmented } from '../components/ui'
 
 type Lvl = 'all' | 'info' | 'warn' | 'error'
 const RANK: Record<LogLine['level'], number> = { trace: 0, debug: 1, info: 2, warn: 3, error: 4, fatal: 5 }
 
-export default function Logs(): React.JSX.Element {
-  const all = useStore(logs)
+const clock = new Intl.DateTimeFormat('ru-RU', { timeStyle: 'medium' })
+
+export default memo(function Logs(): React.JSX.Element {
+  const [all, setAll] = useState<LogLine[]>([])
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout>
+    let revision: number | undefined
+    const poll = async (): Promise<void> => {
+      try {
+        if (document.hidden) return
+        const batch = await call<{ revision: number; lines: LogLine[] } | null>('logs:poll', revision)
+        if (cancelled) return
+        setFailed(false)
+        if (batch) {
+          revision = batch.revision
+          setAll(batch.lines)
+        }
+      } catch {
+        if (!cancelled) setFailed(true)
+      } finally {
+        if (!cancelled) timer = setTimeout(poll, 500)
+      }
+    }
+    void poll()
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [])
   const [lvl, setLvl] = useState<Lvl>('all')
   const [q, setQ] = useState('')
   const [follow, setFollow] = useState(true)
@@ -54,10 +83,10 @@ export default function Logs(): React.JSX.Element {
         />
         <button className={`btn ${follow ? 'primary-soft' : ''}`} onClick={() => setFollow(!follow)} title="Автопрокрутка"><ArrowDownToLine size={15} /></button>
         <button className="btn" title="Скопировать" onClick={() => {
-          void navigator.clipboard.writeText(list.map((l) => `${new Date(l.t).toLocaleTimeString('ru-RU')} ${l.text}`).join('\n'))
+          void navigator.clipboard.writeText(list.map((l) => `${clock.format(l.t)} ${l.text}`).join('\n'))
           toast('ok', `Скопировано строк: ${list.length}`)
         }}><Copy size={15} /></button>
-        <button className="btn" title="Очистить" onClick={() => void act(call('logs:clear')).then(() => logs.set([]))}><Trash2 size={15} /></button>
+        <button className="btn" title="Очистить" onClick={() => void act(call('logs:clear'))}><Trash2 size={15} /></button>
       </div>
       <div
         className="logbox card"
@@ -68,10 +97,11 @@ export default function Logs(): React.JSX.Element {
           if (atBottom !== follow) setFollow(atBottom)
         }}
       >
-        {list.length === 0 && <div className="muted log-empty">Пока тихо. Логи ядра появятся после подключения.</div>}
+        {failed && <div className="muted log-empty">Не удалось обновить логи. Повторяем запрос…</div>}
+        {!failed && list.length === 0 && <div className="muted log-empty">Пока тихо. Логи ядра появятся после подключения.</div>}
         {list.map((l, i) => (
           <div key={i} className={`log log-${l.level}`}>
-            <span className="log-t">{new Date(l.t).toLocaleTimeString('ru-RU')}</span>
+            <span className="log-t">{clock.format(l.t)}</span>
             <span className="log-l">{l.level}</span>
             <span className="log-x">{l.text.replace(/^(TRACE|DEBUG|INFO|WARN|ERROR|FATAL)\s*/, '')}</span>
           </div>
@@ -79,4 +109,4 @@ export default function Logs(): React.JSX.Element {
       </div>
     </div>
   )
-}
+})

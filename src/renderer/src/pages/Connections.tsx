@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Network, Pause, Play, Search, X, XCircle } from 'lucide-react'
-import { act, AppState, bytes, call, duration, useNow } from '../api'
+import { act, AppState, bytes, call, duration } from '../api'
 import { Empty } from '../components/ui'
 
 interface Conn {
@@ -27,14 +27,20 @@ export default function Connections({ st }: { st: AppState }): React.JSX.Element
   const [speeds, setSpeeds] = useState<Map<string, number>>(new Map())
   const [paused, setPaused] = useState(false)
   const [q, setQ] = useState('')
-  const now = useNow()
+  const [now, setNow] = useState(Date.now)
 
   useEffect(() => {
     if (!running || paused) return
+    let cancelled = false
+    let pending = false
     let prev = new Map<string, number>()
     const tick = async (): Promise<void> => {
+      if (pending || document.hidden) return
+      pending = true
       try {
         const r = await call<{ connections: Conn[] | null }>('connections')
+        if (cancelled) return
+        setNow(Date.now())
         const list = r.connections ?? []
         const sp = new Map<string, number>()
         for (const c of list) {
@@ -46,11 +52,16 @@ export default function Connections({ st }: { st: AppState }): React.JSX.Element
         setConns(list)
       } catch {
         /* ядро перезапускается */
+      } finally {
+        pending = false
       }
     }
     void tick()
     const i = setInterval(() => void tick(), 1000)
-    return () => clearInterval(i)
+    return () => {
+      cancelled = true
+      clearInterval(i)
+    }
   }, [running, paused])
 
   const names = useMemo(() => new Map(st.profiles.map((p) => [p.id, p.name])), [st.profiles])

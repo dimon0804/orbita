@@ -1,5 +1,5 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
-import type { CoreStatus, Group, LogLine, Profile, Settings } from '@shared/types'
+import type { CoreStatus, Group, Profile, Settings } from '@shared/types'
 
 declare global {
   interface Window {
@@ -72,7 +72,7 @@ export const speed = createStore<SpeedPoint[]>(
 )
 export const session = createStore({ up: 0, down: 0 })
 
-export const logs = createStore<LogLine[]>([])
+export const startupError = createStore(false)
 
 export interface Toast {
   id: number
@@ -103,9 +103,13 @@ let started = false
 export function startBridge(): void {
   if (started) return
   started = true
-  void call<AppState>('state').then(appState.set)
-  void call<LogLine[]>('logs').then(logs.set)
+  void call<AppState>('state').then((s) => {
+    if (!appState.get()) appState.set(s)
+  }).catch(() => startupError.set(true))
+  const delays = new Map<string, { latency: number | null; latencyAt: number }>()
+  let latencyTimer: ReturnType<typeof setTimeout> | undefined
   on('state', (s) => {
+    delays.clear()
     const prev = appState.get()
     const next = s as AppState
     if (prev?.status.state !== 'running' && next.status.state === 'running') session.set({ up: 0, down: 0 })
@@ -119,11 +123,14 @@ export function startBridge(): void {
     const s = session.get()
     session.set({ up: s.up + t.up, down: s.down + t.down })
   })
-  on('log', (l) => {
-    const arr = logs.get()
-    const next = arr.length > 3000 ? arr.slice(-2500) : arr.slice()
-    next.push(l as LogLine)
-    logs.set(next)
+  on('stats', (p) => {
+    const st = appState.get()
+    if (!st) return
+    const { stats, id, traffic } = p as { stats: DayStat[]; id?: string; traffic?: Profile['traffic'] }
+    const profiles = id && traffic
+      ? st.profiles.map((x) => x.id === id ? { ...x, traffic } : x)
+      : st.profiles
+    appState.set({ ...st, stats, profiles })
   })
   on('update:progress', (p) => {
     const st = appState.get()
@@ -135,16 +142,20 @@ export function startBridge(): void {
   })
   on('latency', (p) => {
     const { id, delay } = p as { id: string; delay: number | null }
-    const st = appState.get()
-    if (!st) return
-    appState.set({
-      ...st,
-      profiles: st.profiles.map((x) => (x.id === id ? { ...x, latency: delay, latencyAt: Date.now() } : x))
-    })
+    delays.set(id, { latency: delay, latencyAt: Date.now() })
+    latencyTimer ??= setTimeout(() => {
+      latencyTimer = undefined
+      const st = appState.get()
+      if (st && delays.size) {
+        const profiles = st.profiles.map((x) => delays.has(x.id) ? { ...x, ...delays.get(x.id) } : x)
+        appState.set({ ...st, profiles })
+      }
+      delays.clear()
+    }, 100)
   })
   // Пока ядро стоит — двигаем график нулями, чтобы он не замирал.
   setInterval(() => {
-    if (appState.get()?.status.state === 'running') return
+    if (appState.get()?.status.state === 'running' || !speed.get().some((p) => p.up || p.down)) return
     const arr = speed.get().slice(1)
     arr.push({ t: Date.now(), up: 0, down: 0 })
     speed.set(arr)

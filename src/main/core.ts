@@ -21,7 +21,7 @@ export interface Traffic {
 
 export function coreVersion(): Promise<string> {
   return new Promise((resolve) => {
-    execFile(coreBin(), ['version'], { windowsHide: true }, (err, out) =>
+    execFile(coreBin(), ['version'], { windowsHide: true, timeout: 10000 }, (err, out) =>
       resolve(err ? 'не найдено' : (out.match(/version\s+(\S+)/)?.[1] ?? '?'))
     )
   })
@@ -46,7 +46,20 @@ function parseLevel(line: string): LogLine['level'] {
 
 export class Core extends EventEmitter {
   status: CoreStatus = { state: 'stopped' }
-  logs: LogLine[] = []
+  // При большом потоке событий сдвигать 3000 строк на каждую запись дорого.
+  // Собираем журнал в хронологическом порядке только по запросу.
+  private logBuffer: LogLine[] = []
+  private logHead = 0
+
+  get logs(): LogLine[] {
+    return this.logBuffer.slice(this.logHead).concat(this.logBuffer.slice(0, this.logHead))
+  }
+
+  set logs(lines: LogLine[]) {
+    this.logBuffer = lines.slice(-MAX_LOGS)
+    this.logHead = 0
+  }
+
   private proc: ChildProcess | null = null
   private secret = ''
   private port = 0
@@ -68,10 +81,13 @@ export class Core extends EventEmitter {
   }
   private xray = new XrayRunner(dataDir(), (level, text) => this.log(level, text))
 
-  private log(level: LogLine['level'], text: string): void {
+  log(level: LogLine['level'], text: string): void {
     const line = { t: Date.now(), level, text }
-    this.logs.push(line)
-    if (this.logs.length > MAX_LOGS) this.logs.splice(0, this.logs.length - MAX_LOGS)
+    if (this.logBuffer.length < MAX_LOGS) this.logBuffer.push(line)
+    else {
+      this.logBuffer[this.logHead] = line
+      this.logHead = (this.logHead + 1) % MAX_LOGS
+    }
     this.emit('log', line)
   }
 
@@ -193,7 +209,7 @@ export class Core extends EventEmitter {
     if (!ok) {
       const alive = this.proc === proc
       // Строки самого ядра начинаются с уровня (FATAL[0001] ...), свои «Ядро завершилось…» пропускаем.
-      const lastErr = [...this.logs]
+      const lastErr = this.logs
         .reverse()
         .find((l) => (l.level === 'error' || l.level === 'fatal') && /^(ERROR|FATAL|PANIC)/i.test(l.text))?.text
       await this.stop()
@@ -250,7 +266,7 @@ export class Core extends EventEmitter {
     while (Date.now() < end) {
       if (!this.proc) return false
       try {
-        const r = await this.api('/version')
+        const r = await this.api('/version', { signal: probeSignal(end) })
         if (r) return true
       } catch {
         /* ещё не поднялось */
@@ -339,6 +355,29 @@ export class Core extends EventEmitter {
   }
 }
 
+// Один зависший запрос к локальному API не должен исчерпать весь срок запуска.
+function probeSignal(end: number): AbortSignal {
+  return AbortSignal.timeout(Math.max(1, Math.min(1000, end - Date.now())))
+}
+
+async function waitForTestCore(proc: ChildProcess, port: number, secret: string): Promise<void> {
+  const end = Date.now() + 8000
+  while (Date.now() < end && proc.exitCode === null && proc.signalCode === null) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/version`, {
+        headers: { Authorization: `Bearer ${secret}` },
+        signal: probeSignal(end)
+      })
+      await response.text()
+      if (response.ok) return
+    } catch {
+      /* ждём */
+    }
+    await new Promise((r) => setTimeout(r, 150))
+  }
+  throw new Error('тестовое ядро не поднялось')
+}
+
 /**
  * Замер задержки: временное ядро только с исходящими и clash api,
  * чтобы мерить даже когда основное подключение выключено.
@@ -360,8 +399,11 @@ export async function measureLatency(
   } catch {
     /* xhttp-профили получат «нет ответа» */
   }
-  let list = profiles.filter((p) => p.outbound.type !== 'xray' || xp[p.id])
-  for (const p of profiles) if (!list.includes(p)) onResult(p.id, null)
+  let list = profiles.filter((p) => {
+    if (p.outbound.type !== 'xray' || xp[p.id]) return true
+    onResult(p.id, null)
+    return false
+  })
   writeFileSync(cfgPath, JSON.stringify(buildTestConfig(list, port, secret, xp)))
   const err = await checkConfig(cfgPath)
   if (err) {
@@ -380,23 +422,15 @@ export async function measureLatency(
     return
   }
 
-  const proc = spawn(coreBin(), ['run', '-c', cfgPath, '--disable-color'], { windowsHide: true, cwd: dataDir() })
+  const proc = spawn(coreBin(), ['run', '-c', cfgPath, '--disable-color'], { windowsHide: true, cwd: dataDir(), stdio: 'ignore' })
   const base = `http://127.0.0.1:${port}`
   const headers = { Authorization: `Bearer ${secret}` }
   try {
-    const end = Date.now() + 8000
-    for (;;) {
-      try {
-        if ((await fetch(base + '/version', { headers })).ok) break
-      } catch {
-        /* ждём */
-      }
-      if (Date.now() > end) throw new Error('тестовое ядро не поднялось')
-      await new Promise((r) => setTimeout(r, 150))
-    }
-    const queue = [...list]
+    await waitForTestCore(proc, port, secret)
+    let next = 0
     const worker = async (): Promise<void> => {
-      for (let p = queue.shift(); p; p = queue.shift()) {
+      while (next < list.length) {
+        const p = list[next++]
         try {
           const r = await fetch(
             `${base}/proxies/${encodeURIComponent(p.id)}/delay?timeout=6000&url=${encodeURIComponent(url)}`,
@@ -437,17 +471,8 @@ export async function withProfileProxy<T>(profile: Profile, fn: (port: number) =
     writeFileSync(cfgPath, JSON.stringify(buildTestConfig([profile], api, secret, xp, { listenPort: listen, profileId: profile.id })))
     const err = await checkConfig(cfgPath)
     if (err) throw new Error(err.split(/\r?\n/).pop())
-    proc = spawn(coreBin(), ['run', '-c', cfgPath, '--disable-color'], { windowsHide: true, cwd: dataDir() })
-    const end = Date.now() + 8000
-    for (;;) {
-      try {
-        if ((await fetch(`http://127.0.0.1:${api}/version`, { headers: { Authorization: `Bearer ${secret}` } })).ok) break
-      } catch {
-        /* ждём */
-      }
-      if (Date.now() > end) throw new Error('тестовое ядро не поднялось')
-      await new Promise((r) => setTimeout(r, 150))
-    }
+    proc = spawn(coreBin(), ['run', '-c', cfgPath, '--disable-color'], { windowsHide: true, cwd: dataDir(), stdio: 'ignore' })
+    await waitForTestCore(proc, api, secret)
     return await fn(listen)
   } finally {
     proc?.kill()

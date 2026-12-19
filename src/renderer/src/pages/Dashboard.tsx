@@ -1,5 +1,4 @@
-import { useEffect, useState } from 'react'
-import { Area, AreaChart, ResponsiveContainer, Tooltip, YAxis } from 'recharts'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import {
   ArrowDown, ArrowUp, ChevronRight, Clock, Globe2, Laptop, Layers, Power, RefreshCw, ShieldAlert, ShieldCheck, Waypoints, Zap
 } from 'lucide-react'
@@ -10,6 +9,13 @@ import {
 import { Segmented } from '../components/ui'
 import { UpdateCard } from './About'
 import type { PageId } from '../App'
+
+const SpeedChart = lazy(() => import('./SpeedChart'))
+
+function Uptime({ start }: { start: number }): React.JSX.Element {
+  const now = useNow()
+  return <div className="hero-sub"><Clock size={14} /> {duration(now - start)}</div>
+}
 
 interface IpInfo {
   ip?: string
@@ -23,9 +29,14 @@ export default function Dashboard({ st, go }: { st: AppState; go: (p: PageId) =>
   const { settings: s, status } = st
   const running = status.state === 'running'
   const busy = status.state === 'starting' || status.state === 'stopping'
+  const [visible, setVisible] = useState(!document.hidden)
+  useEffect(() => {
+    const changed = (): void => setVisible(!document.hidden)
+    document.addEventListener('visibilitychange', changed)
+    return () => document.removeEventListener('visibilitychange', changed)
+  }, [])
   const sp = useStore(speed)
   const sess = useStore(session)
-  const now = useNow()
   const [ip, setIp] = useState<IpInfo | null>(null)
   const [ipLoading, setIpLoading] = useState(false)
 
@@ -34,12 +45,13 @@ export default function Dashboard({ st, go }: { st: AppState; go: (p: PageId) =>
   const [autoNow, setAutoNow] = useState<string | null>(null)
   useEffect(() => {
     if (!isAuto || !running) return setAutoNow(null)
+    if (!visible) return
     const tick = (): void =>
       void call<Record<string, { now?: string }>>('core:proxies').then((p) => setAutoNow(p.auto?.now ?? null)).catch(() => {})
     tick()
     const i = setInterval(tick, 5000)
     return () => clearInterval(i)
-  }, [isAuto, running])
+  }, [isAuto, running, visible])
   const prof = isAuto
     ? st.profiles.find((p) => p.id === autoNow)
     : (st.profiles.find((p) => p.id === selId) ?? st.profiles[0])
@@ -85,8 +97,6 @@ export default function Dashboard({ st, go }: { st: AppState; go: (p: PageId) =>
     { value: 'direct', label: 'Напрямую', hint: 'Ядро работает, но всё идёт мимо прокси' }
   ]
 
-  const max = Math.max(1024 * 64, ...sp.map((p) => Math.max(p.up, p.down)))
-
   return (
     <div className="dash">
       {st.update?.available && <div className="dash-update"><UpdateCard st={st} compact /></div>}
@@ -105,7 +115,7 @@ export default function Dashboard({ st, go }: { st: AppState; go: (p: PageId) =>
             {status.state === 'starting' ? 'Подключаюсь…' : status.state === 'stopping' ? 'Отключаюсь…' : running ? 'Защищено' : 'Не подключено'}
           </div>
           {running && status.startedAt ? (
-            <div className="hero-sub"><Clock size={14} /> {duration(now - status.startedAt)}</div>
+            <Uptime start={status.startedAt} />
           ) : st.killSwitchActive && !busy ? (
             <div className="hero-sub hero-err">
               <ShieldAlert size={14} /> Kill switch закрыл интернет, пока нет подключения.{' '}
@@ -172,29 +182,13 @@ export default function Dashboard({ st, go }: { st: AppState; go: (p: PageId) =>
           <span className="muted">последние 90 секунд</span>
         </div>
         <div className="chart">
-          <ResponsiveContainer width="100%" height="100%">
-            <AreaChart data={sp} margin={{ top: 6, right: 0, left: 0, bottom: 0 }}>
-              <defs>
-                <linearGradient id="gDown" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="var(--accent)" stopOpacity={0.45} />
-                  <stop offset="100%" stopColor="var(--accent)" stopOpacity={0} />
-                </linearGradient>
-                <linearGradient id="gUp" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="var(--up)" stopOpacity={0.35} />
-                  <stop offset="100%" stopColor="var(--up)" stopOpacity={0} />
-                </linearGradient>
-              </defs>
-              <YAxis hide domain={[0, max * 1.15]} />
-              <Tooltip
-                cursor={{ stroke: 'var(--line-strong)' }}
-                contentStyle={{ background: 'var(--panel-2)', border: '1px solid var(--line)', borderRadius: 10, fontSize: 12 }}
-                labelFormatter={() => ''}
-                formatter={(v, n) => [rate(Number(v)), n === 'down' ? 'Загрузка' : 'Отдача']}
-              />
-              <Area type="monotone" dataKey="down" stroke="var(--accent)" strokeWidth={2} fill="url(#gDown)" isAnimationActive={false} />
-              <Area type="monotone" dataKey="up" stroke="var(--up)" strokeWidth={1.6} fill="url(#gUp)" isAnimationActive={false} />
-            </AreaChart>
-          </ResponsiveContainer>
+          {visible && sp.some((p) => p.down || p.up) ? (
+            <Suspense fallback={null}>
+              <SpeedChart sp={sp} />
+            </Suspense>
+          ) : (
+            <div className="chart-idle muted small">Нет трафика</div>
+          )}
         </div>
       </section>
 
